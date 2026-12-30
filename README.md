@@ -1,5 +1,7 @@
 # OpenAMP Foundry
 
+**Website:** <https://runlumi.app/openamp-foundry/>
+
 **OpenAMP Foundry** is a verification-first, safety-constrained dry-lab foundry for AI-assisted antimicrobial peptide (AMP) discovery.
 
 It is designed around a strict principle:

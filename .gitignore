@@ -36,7 +36,6 @@ dist/
 .eggs/
 *.egg
 pip-wheel-metadata/
-site/
 
 # Dependency / tool lock scratch files
 pip-log.txt
@@ -165,3 +164,9 @@ temp/
 .commandcode/
 external_validation/
 *.zip
+
+# Generated hosting output
+.hosting/
+site/dist/
+.wrangler/
+node_modules/
