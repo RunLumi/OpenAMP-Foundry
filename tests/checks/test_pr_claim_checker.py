@@ -12,8 +12,10 @@ from openamp_foundry.checks.pr_claim_checker import (
     SCANNABLE_EXTENSIONS,
     _is_allowlisted,
     _scan_file,
+    check_added_lines,
     check_pr_claims,
     format_pr_claim_report,
+    parse_added_lines,
 )
 
 
@@ -80,36 +82,65 @@ class TestPRClaimReport:
 # --- _is_allowlisted ---
 
 class TestIsAllowlisted:
-    def test_allowlisted_by_name(self, tmp_path):
+    def test_allowlisted_by_root_relative_path(self, tmp_path):
         f = tmp_path / "AGENTS.md"
         f.write_text("content")
-        assert _is_allowlisted(f, PR_ALLOWLIST) is True
+        assert _is_allowlisted(f, PR_ALLOWLIST, root=tmp_path) is True
 
     def test_not_allowlisted(self, tmp_path):
         f = tmp_path / "new_doc.md"
         f.write_text("content")
-        assert _is_allowlisted(f, PR_ALLOWLIST) is False
+        assert _is_allowlisted(f, PR_ALLOWLIST, root=tmp_path) is False
 
-    def test_check_claims_allowlisted(self, tmp_path):
-        f = tmp_path / "check_claims.py"
-        f.write_text("content")
-        assert _is_allowlisted(f, PR_ALLOWLIST) is True
+    def test_same_name_in_other_directory_not_allowlisted(self, tmp_path):
+        """A bare name must not exempt every file that shares it.
 
-    def test_mission_allowlisted(self, tmp_path):
-        f = tmp_path / "MISSION.md"
-        f.write_text("content")
-        assert _is_allowlisted(f, PR_ALLOWLIST) is True
+        The repo keeps a per-directory AGENTS.md in dozens of folders. Only
+        the root contract quotes the forbidden phrases on purpose.
+        """
+        nested = tmp_path / "docs" / "research" / "AGENTS.md"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("content")
+        assert _is_allowlisted(nested, PR_ALLOWLIST, root=tmp_path) is False
+
+    def test_scanner_source_allowlisted_only_at_its_real_path(self, tmp_path):
+        real = tmp_path / "scripts" / "safety" / "check_claims.py"
+        real.parent.mkdir(parents=True)
+        real.write_text("content")
+        stray = tmp_path / "check_claims.py"
+        stray.write_text("content")
+        assert _is_allowlisted(real, PR_ALLOWLIST, root=tmp_path) is True
+        assert _is_allowlisted(stray, PR_ALLOWLIST, root=tmp_path) is False
+
+    def test_file_outside_root_never_allowlisted(self, tmp_path):
+        root = tmp_path / "repo"
+        root.mkdir()
+        outside = tmp_path / "AGENTS.md"
+        outside.write_text("content")
+        assert _is_allowlisted(outside, PR_ALLOWLIST, root=root) is False
+
+    def test_relative_path_resolved_against_working_directory(self, tmp_path, monkeypatch):
+        (tmp_path / "MISSION.md").write_text("content")
+        monkeypatch.chdir(tmp_path)
+        assert _is_allowlisted(Path("MISSION.md"), PR_ALLOWLIST) is True
+        assert _is_allowlisted(Path("./MISSION.md"), PR_ALLOWLIST) is True
 
     def test_custom_allowlist(self, tmp_path):
         f = tmp_path / "custom.md"
         f.write_text("content")
         custom = frozenset({"custom.md"})
-        assert _is_allowlisted(f, custom) is True
+        assert _is_allowlisted(f, custom, root=tmp_path) is True
 
     def test_empty_allowlist_never_matches(self, tmp_path):
         f = tmp_path / "AGENTS.md"
         f.write_text("content")
-        assert _is_allowlisted(f, frozenset()) is False
+        assert _is_allowlisted(f, frozenset(), root=tmp_path) is False
+
+    def test_every_default_entry_names_a_real_repo_file(self):
+        """A dead exemption hides nothing today and misleads tomorrow."""
+        repo_root = Path(__file__).resolve().parents[2]
+        missing = sorted(e for e in PR_ALLOWLIST if not (repo_root / e).is_file())
+        assert missing == []
 
 
 # --- _scan_file ---
@@ -229,7 +260,7 @@ class TestCheckPRClaims:
     def test_allowlisted_file_not_scanned(self, tmp_path):
         f = tmp_path / "AGENTS.md"
         f.write_text("proven drug candidate cures")
-        report = check_pr_claims([f])
+        report = check_pr_claims([f], root=tmp_path)
         assert report.files_scanned == 0
         assert report.is_clean is True
 
@@ -269,8 +300,31 @@ class TestCheckPRClaims:
     def test_custom_allowlist_applied(self, tmp_path):
         f = tmp_path / "skip_me.md"
         f.write_text("proven")
-        report = check_pr_claims([f], allowlist=frozenset({"skip_me.md"}))
+        report = check_pr_claims(
+            [f], allowlist=frozenset({"skip_me.md"}), root=tmp_path
+        )
         assert report.files_scanned == 0
+        assert report.files_skipped == 1
+        assert report.skipped_files == ["skip_me.md"]
+
+    def test_nested_namesake_of_allowlisted_file_is_scanned(self, tmp_path):
+        top = tmp_path / "AGENTS.md"
+        top.write_text("proven")
+        nested = tmp_path / "docs" / "AGENTS.md"
+        nested.parent.mkdir()
+        nested.write_text("proven drug candidate")
+        report = check_pr_claims([top, nested], root=tmp_path)
+        assert report.skipped_files == ["AGENTS.md"]
+        assert report.files_scanned == 1
+        assert report.is_clean is False
+        assert {v.file_path for v in report.violations} == {str(nested)}
+
+    def test_exempted_files_are_named_in_the_formatted_report(self, tmp_path):
+        top = tmp_path / "AGENTS.md"
+        top.write_text("proven")
+        text = format_pr_claim_report(check_pr_claims([top], root=tmp_path))
+        assert "Files exempted by allowlist: 1" in text
+        assert "(not scanned) AGENTS.md" in text
 
     def test_custom_extensions_applied(self, tmp_path):
         f = tmp_path / "data.xyz"
@@ -408,3 +462,208 @@ class TestFormatPRClaimReport:
         r = self._violation_report(tmp_path)
         text = format_pr_claim_report(r)
         assert "computational" in text.lower() or "Computational" in text
+
+
+# --- Added-line scanning (what a PR introduces, not what the file already says) ---
+
+_DIFF = """\
+diff --git a/docs/new.md b/docs/new.md
+index 1111111..2222222 100644
+--- a/docs/new.md
++++ b/docs/new.md
+@@ -3,0 +4,2 @@ heading
++This peptide is a proven antimicrobial.
++A neutral added line.
+@@ -9 +11 @@
+-An old line that said drug candidate.
++A rewritten neutral line.
+diff --git a/docs/gone.md b/docs/gone.md
+deleted file mode 100644
+--- a/docs/gone.md
++++ /dev/null
+@@ -1 +0,0 @@
+-safe in humans
+diff --git a/src/mod.py b/src/mod.py
+--- a/src/mod.py
++++ b/src/mod.py
+@@ -0,0 +1 @@
++# a cure for everything
+diff --git a/data/table.csv b/data/table.csv
+--- a/data/table.csv
++++ b/data/table.csv
+@@ -0,0 +1 @@
++proven,1
+diff --git a/AGENTS.md b/AGENTS.md
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -0,0 +1 @@
++Never write "proven".
+"""
+
+
+class TestParseAddedLines:
+    def test_returns_added_lines_with_new_file_line_numbers(self):
+        added = parse_added_lines(_DIFF)
+        assert ("docs/new.md", 4, "This peptide is a proven antimicrobial.") in added
+        assert ("docs/new.md", 5, "A neutral added line.") in added
+        assert ("docs/new.md", 11, "A rewritten neutral line.") in added
+
+    def test_removed_lines_and_deleted_files_are_not_returned(self):
+        added = parse_added_lines(_DIFF)
+        assert all("old line" not in text for _, _, text in added)
+        assert all(path != "docs/gone.md" for path, _, _ in added)
+        assert all(path != "/dev/null" for path, _, _ in added)
+
+    def test_added_line_that_starts_with_plus_signs_is_kept(self):
+        diff = "--- a/x.md\n+++ b/x.md\n@@ -0,0 +1,2 @@\n+++ proven +++\n+second\n"
+        assert parse_added_lines(diff) == [("x.md", 1, "++ proven +++"), ("x.md", 2, "second")]
+
+    def test_empty_diff(self):
+        assert parse_added_lines("") == []
+
+
+class TestCheckAddedLines:
+    def test_flags_only_added_lines(self):
+        report = check_added_lines(parse_added_lines(_DIFF))
+        flagged = {(v.file_path, v.line_number) for v in report.violations}
+        assert flagged == {("docs/new.md", 4), ("src/mod.py", 1)}
+        assert not report.is_clean
+
+    def test_one_line_can_break_two_rules(self):
+        report = check_added_lines([("docs/a.md", 1, "a proven antimicrobial")])
+        assert report.total_violations == 2
+        assert report.files_with_violations == 1
+
+    def test_unscannable_extension_is_ignored(self):
+        report = check_added_lines([("data/table.csv", 1, "proven,1")])
+        assert report.is_clean
+        assert report.files_scanned == 0
+
+    def test_allowlisted_file_is_reported_as_skipped(self):
+        report = check_added_lines([("AGENTS.md", 1, 'Never write "proven".')])
+        assert report.is_clean
+        assert report.skipped_files == ["AGENTS.md"]
+        assert report.files_scanned == 0
+
+    def test_same_name_in_a_subfolder_is_not_allowlisted(self):
+        report = check_added_lines([("docs/AGENTS.md", 1, "this is proven")])
+        assert report.total_violations == 1
+
+    def test_clean_report_counts_files(self):
+        report = check_added_lines([("a.md", 1, "x"), ("a.md", 2, "y"), ("b.py", 1, "z")])
+        assert report.is_clean
+        assert report.files_scanned == 2
+        assert "2" in report.summary
+
+    def test_negated_phrase_is_still_flagged(self):
+        # The scan is lexical: it cannot tell a warning from a claim. That is
+        # why the make target is advisory and a human reads each finding.
+        report = check_added_lines([("docs/a.md", 7, "This is not proven.")])
+        assert report.total_violations == 1
+
+
+# --- scripts/safety/check_pr_claims.py against a real git repository ---
+
+def _load_script():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "safety" / "check_pr_claims.py"
+    spec = importlib.util.spec_from_file_location("check_pr_claims_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git(repo: Path, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-c", "commit.gpgsign=false", *args],
+        cwd=repo, check=True, capture_output=True,
+    )
+
+
+@pytest.fixture
+def change_repo(tmp_path, monkeypatch):
+    # A git hook exports GIT_DIR, GIT_INDEX_FILE and GIT_WORK_TREE. With those
+    # set, every git command below would act on the repository running the hook
+    # instead of this temporary one. Remove them before any git call.
+    import os
+
+    for name in [key for key in os.environ if key.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "old.md").write_text("This was already proven.\nSecond line.\n")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "work")
+    monkeypatch.chdir(repo)
+    return repo
+
+
+class TestCheckPrClaimsScript:
+    def test_existing_phrase_is_not_reported(self, change_repo, capsys):
+        (change_repo / "docs" / "old.md").write_text(
+            "This was already proven.\nSecond line.\nA neutral third line.\n"
+        )
+        assert _load_script().main(["--base", "main", "--fail-on-findings"]) == 0
+        assert "CLEAN" in capsys.readouterr().out
+
+    def test_committed_added_phrase_fails_in_strict_mode(self, change_repo, capsys):
+        (change_repo / "docs" / "new.md").write_text("ok\nA drug candidate.\n")
+        _git(change_repo, "add", "-A")
+        _git(change_repo, "commit", "-q", "-m", "add")
+        script = _load_script()
+        assert script.main(["--base", "main", "--fail-on-findings"]) == script.EXIT_FINDINGS
+        assert "docs/new.md:2" in capsys.readouterr().out
+
+    def test_uncommitted_added_phrase_is_seen(self, change_repo, capsys):
+        (change_repo / "docs" / "old.md").write_text(
+            "This was already proven.\nSecond line.\nSafe in humans.\n"
+        )
+        script = _load_script()
+        assert script.main(["--base", "main", "--fail-on-findings"]) == script.EXIT_FINDINGS
+        assert "docs/old.md:3" in capsys.readouterr().out
+
+    def test_findings_do_not_fail_without_the_strict_flag(self, change_repo, capsys):
+        (change_repo / "docs" / "old.md").write_text("This was already proven.\nA cure.\n")
+        assert _load_script().main(["--base", "main"]) == 0
+        assert "VIOLATION" in capsys.readouterr().out
+
+    def test_missing_base_is_not_reported_as_clean(self, change_repo, capsys):
+        script = _load_script()
+        assert script.main(["--base", "no-such-ref"]) == script.EXIT_NOT_RUN
+        captured = capsys.readouterr()
+        assert "NOT RUN" in captured.err
+        assert "CLEAN" not in captured.out
+
+    def test_fixture_repository_is_the_temporary_one(self, change_repo):
+        import subprocess
+
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        assert Path(top).resolve() == change_repo.resolve()
+
+
+# --- make agent-check runs the added-lines scan as an advisory step ---
+
+class TestAgentCheckWiring:
+    MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
+
+    def test_agent_check_depends_on_the_advisory_scan(self):
+        rule = next(
+            line for line in self.MAKEFILE.read_text().splitlines()
+            if line.startswith("agent-check:")
+        )
+        assert "pr-claim-check-advisory" in rule.split(":", 1)[1].split()
+
+    def test_advisory_target_says_not_run_instead_of_passing_silently(self):
+        text = self.MAKEFILE.read_text()
+        recipe = text.split("\npr-claim-check-advisory:", 1)[1].split("\n\n", 1)[0]
+        assert "check_pr_claims.py" in recipe
+        assert "--fail-on-findings" not in recipe
+        assert "NOT RUN" in recipe
