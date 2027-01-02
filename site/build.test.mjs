@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { BOUNDARY, build, escape, readLadder, readScope, SITE } from './build.mjs';
+import { BOUNDARY, build, escape, pageDates, PAGE_SOURCES, readLadder, readScope, SITE } from './build.mjs';
 import { canonicalOf, filesIn } from './hosting.mjs';
 
 const folder = mkdtempSync(join(tmpdir(), 'openamp-'));
@@ -35,6 +35,21 @@ test('the ladder shows the policy levels and marks only the current ones', () =>
   assert.equal(read('index.html').match(/<li class="reached">/g).length, current + 1);
   for (const level of levels) assert.ok(read('evidence/index.html').includes(escape(level.name)), level.name);
   assert.ok(readScope().outside.includes('operational laboratory methods;'));
+});
+
+test('a page is dated only when Git can say when its sources changed', () => {
+  const other = join(folder, 'dated', 'dist');
+  build(other, {});
+  for (const name of ['index.html', 'evidence/index.html', 'safety/index.html', 'sitemap.xml']) {
+    assert.doesNotMatch(readFileSync(join(other, name), 'utf8'), /lastmod|dateModified|last changed/, name);
+  }
+  build(other, { 'safety/': '2026-01-02' });
+  const safety = readFileSync(join(other, 'safety/index.html'), 'utf8');
+  assert.match(safety, /<time datetime="2026-01-02">/);
+  assert.match(safety, /"dateModified":"2026-01-02"/);
+  assert.equal(readFileSync(join(other, 'sitemap.xml'), 'utf8').match(/<lastmod>/g).length, 1);
+  assert.deepEqual(pageDates(folder), {}, 'a folder outside Git gives no dates');
+  for (const files of Object.values(PAGE_SOURCES)) for (const file of files) assert.ok(existsSync(new URL(`../${file}`, import.meta.url)), file);
 });
 
 test('a changed policy document stops the build', () => {

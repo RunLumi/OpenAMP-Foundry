@@ -2,6 +2,7 @@
 // Build the public site: node site/build.mjs [output]
 // The proof ladder and safety scope are read from their policy documents, so the
 // site cannot claim more than docs/evidence/PROOF_LADDER.md and SAFETY.md allow.
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -49,10 +50,31 @@ export function readScope(source = read('SAFETY.md')) {
   return scope;
 }
 
+/** The files whose text appears on each page. */
+export const PAGE_SOURCES = {
+  '': ['site/build.mjs', 'docs/evidence/PROOF_LADDER.md'],
+  'evidence/': ['site/build.mjs', 'docs/evidence/PROOF_LADDER.md'],
+  'safety/': ['site/build.mjs', 'SAFETY.md'],
+};
+
+/**
+ * The day each page's sources last changed, from Git. A shallow clone or a
+ * missing Git gives no date, so a page never claims one that cannot be checked.
+ */
+export function pageDates(cwd = root) {
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  try {
+    if (git('rev-parse', '--is-shallow-repository') !== 'false') return {};
+    return Object.fromEntries(Object.entries(PAGE_SOURCES).map(([path, files]) => [path, git('log', '-1', '--format=%cs', '--', ...files)]));
+  } catch {
+    return {};
+  }
+}
+
 const list = (items) => `<ul>${items.map((item) => `<li>${inline(item.replace(/[;.]$/, ''))}</li>`).join('')}</ul>`;
 const block = (text) => (bullets(text).length ? list(bullets(text)) : text.split(/\n\n+/).map((p) => `<p>${inline(p.replace(/^> /gm, '').replace(/\n/g, ' '))}</p>`).join(''));
 
-function layout({ path, title, description, body, data, noindex = false }) {
+function layout({ path, title, description, body, data, updated, noindex = false }) {
   const url = SITE + path;
   const link = (target, label) => `<a href="${BASE}${target}"${target === path ? ' aria-current="page"' : ''}>${label}</a>`;
   return `<!doctype html>
@@ -75,7 +97,7 @@ ${noindex ? '<meta name="robots" content="noindex">' : `<link rel="canonical" hr
 <meta name="theme-color" content="#f7c843">
 <link rel="icon" href="${BASE}icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="${BASE}style.css">
-${data ? `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', ...data }).replaceAll('<', '\\u003c')}</script>` : ''}
+${data ? `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', ...data, ...(updated && { dateModified: updated }) }).replaceAll('<', '\\u003c')}</script>` : ''}
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -83,7 +105,7 @@ ${data ? `<script type="application/ld+json">${JSON.stringify({ '@context': 'htt
 <main id="main">
 ${body}
 </main>
-<footer><div class="wrap"><p>${BOUNDARY}</p><p class="links"><a href="${REPO}/blob/main/RESPONSIBLE_USE.md">Responsible use</a> <a href="${REPO}/blob/main/CONTRIBUTING.md">How to contribute</a> <a href="${REPO}/blob/main/CITATION.cff">Cite this project</a> <a href="${BASE}llms.txt">Text for AI tools</a> <a href="https://runlumi.app/">RunLumi</a></p></div></footer>
+<footer><div class="wrap"><p>${BOUNDARY}</p>${updated ? `<p>Page last changed <time datetime="${updated}">${updated}</time>.</p>` : ''}<p class="links"><a href="${REPO}/blob/main/RESPONSIBLE_USE.md">Responsible use</a> <a href="${REPO}/blob/main/CONTRIBUTING.md">How to contribute</a> <a href="${REPO}/blob/main/CITATION.cff">Cite this project</a> <a href="${BASE}llms.txt">Text for AI tools</a> <a href="https://runlumi.app/">RunLumi</a></p></div></footer>
 </body>
 </html>
 `;
@@ -97,9 +119,10 @@ const CHECKS = [
   ['Human review', 'Qualified people decide whether anything goes further.'],
 ];
 
-function homePage({ levels, current }) {
+function homePage({ levels, current }, updated) {
   const rungs = [...levels].reverse().map((level) => `<li class="${level.number <= current ? 'reached' : ''}"><a href="${BASE}evidence/#level-${level.number}"><b>${level.number}</b><span>${escape(level.name)}</span></a></li>`).join('');
   return layout({
+    updated,
     path: '',
     title: `${NAME}: check antimicrobial peptide candidates before the lab`,
     description: 'Open-source Python tools that rank antimicrobial peptide candidates, record the evidence and its limits, and prepare them for qualified expert review.',
@@ -132,8 +155,9 @@ make demo</code></pre></div></section>
   });
 }
 
-function evidencePage({ levels, current, shortcuts }) {
+function evidencePage({ levels, current, shortcuts }, updated) {
   return layout({
+    updated,
     path: 'evidence/',
     title: `Evidence levels for peptide candidates | ${NAME}`,
     description: 'Eleven levels, from a valid sequence to clinical relevance, with the evidence each one needs, the claim it allows and the claim it does not.',
@@ -144,9 +168,10 @@ function evidencePage({ levels, current, shortcuts }) {
   });
 }
 
-function safetyPage(scope) {
+function safetyPage(scope, updated) {
   const group = (title, items) => `<div><h2>${title}</h2>${list(items)}</div>`;
   return layout({
+    updated,
     path: 'safety/',
     title: `Safety scope and release rules | ${NAME}`,
     description: 'What OpenAMP Foundry does and refuses to do: no laboratory methods, no medical use, and no release of unscreened peptide candidate lists.',
@@ -157,12 +182,12 @@ function safetyPage(scope) {
   });
 }
 
-export function build(output) {
+export function build(output, dates = pageDates()) {
   const ladder = readLadder();
   const pages = {
-    'index.html': homePage(ladder),
-    'evidence/index.html': evidencePage(ladder),
-    'safety/index.html': safetyPage(readScope()),
+    'index.html': homePage(ladder, dates['']),
+    'evidence/index.html': evidencePage(ladder, dates['evidence/']),
+    'safety/index.html': safetyPage(readScope(), dates['safety/']),
   };
   const paths = Object.keys(pages).map((name) => name.replace(/index\.html$/, ''));
   const files = {
@@ -170,7 +195,7 @@ export function build(output) {
     '404.html': layout({ path: '404.html', title: `Page not found | ${NAME}`, description: 'This page does not exist.', noindex: true, body: `<section class="head"><div class="wrap"><h1>This page does not exist</h1><p class="lead"><a href="${BASE}">Go to the ${NAME} home page</a></p></div></section>` }),
     'llms.txt': `# ${NAME}\n\n> Open-source Python software that ranks antimicrobial peptide candidates and records the evidence. ${BOUNDARY}\n\n- [Overview](${SITE})\n- [Evidence levels](${SITE}evidence/): most outputs are at levels 0 to ${ladder.current}\n- [Safety scope](${SITE}safety/)\n- [Agent guide](${REPO}/blob/main/AGENTS.md)\n- [Current metrics and known weaknesses](${REPO}/blob/main/docs/evidence/METRICS_CURRENT.md)\n- [Source code](${REPO})\n`,
     'robots.txt': `User-agent: *\nAllow: /\nSitemap: ${SITE}sitemap.xml\n`,
-    'sitemap.xml': `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((path) => `<url><loc>${SITE}${path}</loc></url>`).join('\n')}\n</urlset>\n`,
+    'sitemap.xml': `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((path) => `<url><loc>${SITE}${path}</loc>${dates[path] ? `<lastmod>${dates[path]}</lastmod>` : ''}</url>`).join('\n')}\n</urlset>\n`,
   };
   const target = resolve(output);
   if (basename(target) !== 'dist') throw new Error('The output folder must be named dist');
