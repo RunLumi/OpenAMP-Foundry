@@ -52,10 +52,12 @@ safety policy. It must keep all of these:
 
 13. A unique title, description, `<h1>` and absolute canonical URL on every page, with the
     main text in the HTML and JSON-LD that matches what is visible.
-14. A sitemap of canonical, indexable pages with true `lastmod` dates. The build takes them
-    from Git and omits them when the history is incomplete.
+14. A sitemap of canonical, indexable pages with true `lastmod` dates. The build takes each
+    page's date from the Git history of that page's own code and policy document, and omits it
+    when the history is incomplete.
 15. `noindex` on drafts and unreviewed material.
-16. A build check that fails when rules 13 to 15 are broken (`site/build.test.mjs`).
+16. A build check for rules 13 to 15 (`site/build.test.mjs`). It cannot tell whether a date is
+    true.
 17. A post-deployment IndexNow job that sends only added, changed and removed pages.
 
 Submitting the sitemap in Google Search Console and Bing Webmaster Tools is the owner's step.

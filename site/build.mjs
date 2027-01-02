@@ -50,11 +50,14 @@ export function readScope(source = read('SAFETY.md')) {
   return scope;
 }
 
-/** The files whose text appears on each page. */
+/**
+ * What each page's text comes from: its own blocks in this file and the policy
+ * document it reads. The shared header and footer are left out.
+ */
 export const PAGE_SOURCES = {
-  '': ['site/build.mjs', 'docs/evidence/PROOF_LADDER.md'],
-  'evidence/': ['site/build.mjs', 'docs/evidence/PROOF_LADDER.md'],
-  'safety/': ['site/build.mjs', 'SAFETY.md'],
+  '': { code: ['const CHECKS', 'function homePage'], document: 'docs/evidence/PROOF_LADDER.md' },
+  'evidence/': { code: ['function evidencePage'], document: 'docs/evidence/PROOF_LADDER.md' },
+  'safety/': { code: ['function safetyPage'], document: 'SAFETY.md' },
 };
 
 /**
@@ -63,9 +66,14 @@ export const PAGE_SOURCES = {
  */
 export function pageDates(cwd = root) {
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const lastChange = (...range) => git('log', '-1', '--no-patch', '--format=%cs', ...range);
   try {
     if (git('rev-parse', '--is-shallow-repository') !== 'false') return {};
-    return Object.fromEntries(Object.entries(PAGE_SOURCES).map(([path, files]) => [path, git('log', '-1', '--format=%cs', '--', ...files)]));
+    return Object.fromEntries(Object.entries(PAGE_SOURCES).map(([path, { code, document }]) => {
+      // Each block runs from its first line to the next line that closes it.
+      const blocks = code.map((start) => `-L/^${start}/,/^[]}]/:site/build.mjs`);
+      return [path, [lastChange(...blocks), lastChange('--', document)].sort().at(-1)];
+    }));
   } catch {
     return {};
   }
@@ -97,7 +105,7 @@ ${noindex ? '<meta name="robots" content="noindex">' : `<link rel="canonical" hr
 <meta name="theme-color" content="#f7c843">
 <link rel="icon" href="${BASE}icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="${BASE}style.css">
-${data ? `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', ...data, ...(updated && { dateModified: updated }) }).replaceAll('<', '\\u003c')}</script>` : ''}
+${data ? `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', ...data, ...(updated && data['@type'] !== 'SoftwareSourceCode' && { dateModified: updated }) }).replaceAll('<', '\\u003c')}</script>` : ''}
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>

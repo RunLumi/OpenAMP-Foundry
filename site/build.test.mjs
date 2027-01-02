@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,7 @@ const pages = filesIn(dist).filter((name) => name.endsWith('index.html'));
 
 test('each page has its search metadata, sitemap entry and evidence boundary', () => {
   assert.equal(pages.length, 3);
+  const [titles, descriptions] = [new Set(), new Set()];
   for (const name of pages) {
     const html = read(name);
     const url = SITE + name.replace(/index\.html$/, '');
@@ -23,8 +25,12 @@ test('each page has its search metadata, sitemap entry and evidence boundary', (
     assert.equal(html.match(/<h1>/g).length, 1, name);
     assert.match(html, /<meta name="description" content="[^"]{50,170}">/, name);
     assert.ok(html.includes(BOUNDARY), name);
+    titles.add(/<title>(.*?)<\/title>/.exec(html)[1]);
+    descriptions.add(/<meta name="description" content="([^"]*)">/.exec(html)[1]);
     JSON.parse(/<script type="application\/ld\+json">(.*?)<\/script>/s.exec(html)[1]);
   }
+  assert.equal(titles.size, pages.length, 'titles must be unique');
+  assert.equal(descriptions.size, pages.length, 'descriptions must be unique');
   assert.match(read('404.html'), /noindex/);
   assert.ok(read('llms.txt').includes(BOUNDARY));
 });
@@ -49,7 +55,20 @@ test('a page is dated only when Git can say when its sources changed', () => {
   assert.match(safety, /"dateModified":"2026-01-02"/);
   assert.equal(readFileSync(join(other, 'sitemap.xml'), 'utf8').match(/<lastmod>/g).length, 1);
   assert.deepEqual(pageDates(folder), {}, 'a folder outside Git gives no dates');
-  for (const files of Object.values(PAGE_SOURCES)) for (const file of files) assert.ok(existsSync(new URL(`../${file}`, import.meta.url)), file);
+  for (const { document } of Object.values(PAGE_SOURCES)) assert.ok(existsSync(new URL(`../${document}`, import.meta.url)), document);
+});
+
+test('with full history every page gets a date', (t) => {
+  let shallow;
+  try {
+    shallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' }).trim();
+  } catch {
+    shallow = 'unknown';
+  }
+  if (shallow !== 'false') return t.skip('needs full Git history');
+  const dates = pageDates();
+  assert.deepEqual(Object.keys(dates), Object.keys(PAGE_SOURCES));
+  for (const date of Object.values(dates)) assert.match(date, /^\d{4}-\d{2}-\d{2}$/);
 });
 
 test('a changed policy document stops the build', () => {
